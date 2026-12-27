@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ordersketch-agentguard"
+version = "0.3.0"
+description = "Deterministic local CI regression gate for AI-agent tool-call sequences (no LLM calls, no raw arguments)."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "Oleksandr Kiselov", email = "kes10836@gmail.com" }]
+classifiers = [
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+]
+keywords = ["ai-agents", "ci-gate", "opentelemetry", "langfuse", "regression-testing", "observability"]
+dependencies = [
+    "numpy>=1.26,<3",
+]
+
+[project.scripts]
+ordersketch-agentguard = "ordersketch_client:main"
+
+[project.urls]
+Homepage = "https://github.com/kes10836-droid/ordersketch-agentguard"
+Repository = "https://github.com/kes10836-droid/ordersketch-agentguard"
