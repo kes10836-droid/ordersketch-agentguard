@@ -144,4 +144,97 @@ class AgentGuardTests(unittest.TestCase):
                         self.assertEqual(bool(V[x]),bool(den))
                         if den:self.assertAlmostEqual(M[x],C[x]/den,places=12)
 
+from pathlib import Path
+
+class AdapterTests(unittest.TestCase):
+    def test_otlp_json_parsing_and_zero_tool_retention(self):
+        from ordersketch_client import parse_otlp_json, parse_traces
+        payload = {
+            "resourceSpans": [{
+                "scopeSpans": [{
+                    "spans": [
+                        {"traceId": "t1", "startTimeUnixNano": "200", "attributes": [{"key": "gen_ai.operation.name", "value": {"stringValue": "execute_tool"}}, {"key": "gen_ai.tool.name", "value": {"stringValue": "refund"}}]},
+                        {"traceId": "t1", "startTimeUnixNano": "100", "attributes": [{"key": "gen_ai.operation.name", "value": {"stringValue": "execute_tool"}}, {"key": "gen_ai.tool.name", "value": {"stringValue": "auth_email"}}]},
+                        {"traceId": "t_empty", "startTimeUnixNano": "150", "name": "llm_chat", "attributes": []},
+                    ]
+                }]
+            }]
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "otlp.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(parse_otlp_json(p), {"t1": ["auth_email", "refund"], "t_empty": []})
+            self.assertEqual(parse_traces(p, "auto"), {"t1": ["auth_email", "refund"], "t_empty": []})
+
+    def test_otlp_json_rejects_tied_distinct_tools(self):
+        from ordersketch_client import parse_otlp_json
+        payload = {"resourceSpans": [{"scopeSpans": [{"spans": [
+            {"traceId": "t1", "startTimeUnixNano": "100", "attributes": [{"key": "gen_ai.tool.name", "value": {"stringValue": "auth_email"}}]},
+            {"traceId": "t1", "startTimeUnixNano": "100", "attributes": [{"key": "gen_ai.tool.name", "value": {"stringValue": "refund"}}]},
+        ]}]}]}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "tied.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_otlp_json(p)
+
+    def test_langfuse_json_parsing_iso_and_zero_tool_retention(self):
+        from ordersketch_client import parse_langfuse_json, parse_traces
+        payload = {"data": [
+            {"id": "lf1", "observations": [
+                {"type": "TOOL", "name": "refund", "startTime": "2026-12-27T10:00:02.000Z"},
+                {"type": "GENERATION", "name": "gpt-4o", "startTime": "2026-12-27T10:00:00.500Z"},
+                {"type": "TOOL", "name": "auth_email", "startTime": "2026-12-27T10:00:01.000Z"},
+            ]},
+            {"id": "lf_empty", "observations": [{"type": "GENERATION", "name": "gpt-4o", "startTime": "2026-12-27T10:00:00.000Z"}]},
+        ]}
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "langfuse.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertEqual(parse_langfuse_json(p), {"lf1": ["auth_email", "refund"], "lf_empty": []})
+            self.assertEqual(parse_traces(p, "auto"), {"lf1": ["auth_email", "refund"], "lf_empty": []})
+
+    def test_langfuse_json_rejects_tied_distinct_tools(self):
+        from ordersketch_client import parse_langfuse_json
+        payload = [
+            {"traceId": "lf1", "type": "TOOL", "name": "auth_email", "startTime": "2026-12-27T10:00:01Z"},
+            {"traceId": "lf1", "type": "TOOL", "name": "refund", "startTime": "2026-12-27T10:00:01Z"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "lf_tied.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_langfuse_json(p)
+
+    def test_auto_format_handles_jsonl(self):
+        from ordersketch_client import parse_traces
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "flat.jsonl"
+            p.write_text(
+                json.dumps({"trace_id": "a", "start_time_unix_nano": 2, "attributes": {"gen_ai.tool.name": "refund"}}) + "\n"
+                + json.dumps({"trace_id": "a", "start_time_unix_nano": 1, "attributes": {"gen_ai.tool.name": "auth_email"}}) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(parse_traces(p, "auto"), {"a": ["auth_email", "refund"]})
+
+    def test_cli_end_to_end_with_langfuse_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pol = d / "pol.json"
+            pol.write_text(json.dumps({"schema": 1, "rules": [{"id": "r1", "targets": ["refund"], "before_any_of": ["auth_email"]}]}), encoding="utf-8")
+            base = {"data": [{"id": f"b{i}", "observations": [
+                {"type": "TOOL", "name": "auth_email", "startTime": f"2026-12-27T10:00:01.{i:03d}Z"},
+                {"type": "TOOL", "name": "refund", "startTime": f"2026-12-27T10:00:02.{i:03d}Z"},
+            ]} for i in range(10)]}
+            bad = {"data": [{"id": "bad0", "observations": [{"type": "TOOL", "name": "refund", "startTime": "2026-12-27T10:00:01.000Z"}]}]}
+            base_p, bad_p, out_b = d / "base.json", d / "bad.json", d / "baseline.json"
+            base_p.write_text(json.dumps(base), encoding="utf-8")
+            bad_p.write_text(json.dumps(bad), encoding="utf-8")
+            cli = str(Path(__file__).resolve().parent.parent / "ordersketch_client.py")
+            r1 = subprocess.run([sys.executable, cli, "baseline", "--input", str(base_p), "--tools", "auth_email,refund", "--policy", str(pol), "--out", str(out_b)], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = subprocess.run([sys.executable, cli, "check", "--baseline", str(out_b), "--candidate", str(bad_p)], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 1, r2.stderr)
+
+
 if __name__=="__main__":unittest.main()
