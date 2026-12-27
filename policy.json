@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "rules": [
+    {"id": "identify_before_refund", "targets": ["refund"], "before_any_of": ["auth_email", "auth_zip"]},
+    {"id": "verify_before_refund", "targets": ["refund"], "before_any_of": ["verify"]}
+  ]
+}
