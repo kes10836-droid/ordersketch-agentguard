@@ -8,6 +8,7 @@ evaluation binary and mathematical primitives are unchanged from v0.2.
 from __future__ import annotations
 import argparse
 import base64
+from datetime import datetime, timezone
 import math
 from dataclasses import dataclass
 import ctypes
@@ -25,36 +26,52 @@ import numpy as np
 # Compiled Native Engine Loader (libordersketch.so)
 # ---------------------------------------------------------------------------
 def _load_engine() -> ctypes.CDLL:
-    candidates = [
-        Path(__file__).resolve().parent / "libordersketch.so",
-        Path.cwd() / "libordersketch.so",
-    ]
+    import importlib.util
+    here = Path(__file__).resolve().parent
+    search_dirs = [here, here / "native", Path.cwd(), Path.cwd() / "native"]
+    candidates: List[Path] = []
+    spec = importlib.util.find_spec("_ordersketch_native")
+    if spec is not None and spec.origin:
+        candidates.append(Path(spec.origin))
+    for d in search_dirs:
+        if not d.exists():
+            continue
+        for pat in ("_ordersketch_native*.so", "_ordersketch_native*.dylib", "_ordersketch_native*.pyd"):
+            candidates.extend(sorted(d.glob(pat)))
+        for fixed in ("libordersketch.so", "libordersketch.dylib", "ordersketch.dll"):
+            candidates.append(d / fixed)
+
+    seen = set()
     for p in candidates:
-        if p.exists():
-            lib = ctypes.CDLL(str(p))
-            u64p = ctypes.POINTER(ctypes.c_uint64)
-            i32p = ctypes.POINTER(ctypes.c_int32)
-            f64p = ctypes.POINTER(ctypes.c_double)
-            u8p = ctypes.POINTER(ctypes.c_uint8)
+        rp = p.resolve() if p.exists() else None
+        if rp is None or rp in seen:
+            continue
+        seen.add(rp)
+        lib = ctypes.CDLL(str(rp))
+        u64p = ctypes.POINTER(ctypes.c_uint64)
+        i32p = ctypes.POINTER(ctypes.c_int32)
+        f64p = ctypes.POINTER(ctypes.c_double)
+        u8p = ctypes.POINTER(ctypes.c_uint8)
 
-            lib.os_update_batch_i32.argtypes = [
-                ctypes.c_int, ctypes.c_int, u64p, u64p, u64p, i32p, ctypes.c_size_t
-            ]
-            lib.os_update_batch_i32.restype = None
+        lib.os_update_batch_i32.argtypes = [
+            ctypes.c_int, ctypes.c_int, u64p, u64p, u64p, i32p, ctypes.c_size_t
+        ]
+        lib.os_update_batch_i32.restype = None
 
-            lib.os_precedence_matrix.argtypes = [
-                ctypes.c_int, u64p, u64p, f64p, u8p, ctypes.c_uint64
-            ]
-            lib.os_precedence_matrix.restype = None
+        lib.os_precedence_matrix.argtypes = [
+            ctypes.c_int, u64p, u64p, f64p, u8p, ctypes.c_uint64
+        ]
+        lib.os_precedence_matrix.restype = None
 
-            lib.os_depth3_matrix.argtypes = [
-                ctypes.c_int, u64p, u64p, f64p, u8p, ctypes.c_uint64
-            ]
-            lib.os_depth3_matrix.restype = None
-            return lib
+        lib.os_depth3_matrix.argtypes = [
+            ctypes.c_int, u64p, u64p, f64p, u8p, ctypes.c_uint64
+        ]
+        lib.os_depth3_matrix.restype = None
+        return lib
+        
     raise FileNotFoundError(
-        "Compiled OrderSketch native engine (libordersketch.so) not found. "
-        "Place libordersketch.so alongside ordersketch_client.py."
+        "Compiled OrderSketch C++20 native engine not found. "
+       "Install with `python -m pip install .` (requires a C++20 compiler) or build native/ordersketch_native.cpp." 
     )
 
 
@@ -229,6 +246,180 @@ def parse_otel_jsonl(path: Union[str, Path]) -> Dict[str, List[str]]:
             raise ValueError(f"Trace {tid}: tied timestamps for distinct tool names; order ambiguous")
         out[tid] = [tool for _, tool in events]
     return out
+
+
+def _parse_timestamp_ns(value: Any, context: str) -> int:
+    if type(value) is int:
+        if value < 0:
+            raise ValueError(f"{context}: negative timestamp")
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError(f"{context}: empty timestamp")
+        if s.isascii() and s.isdigit():
+            return int(s)
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise ValueError(f"{context}: invalid timestamp {value!r}") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ns = int(round(dt.timestamp() * 1_000_000_000))
+        if ns < 0:
+            raise ValueError(f"{context}: negative timestamp")
+        return ns
+    raise ValueError(f"{context}: timestamp must be nonnegative int or ISO-8601 string")
+
+
+def _finalize_grouped_events(grouped: Dict[str, List[Tuple[int, str]]]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for tid, events in grouped.items():
+        events.sort(key=lambda e: e[0])
+        if any(a[0] == b[0] and a[1] != b[1] for a, b in zip(events, events[1:])):
+            raise ValueError(f"Trace {tid}: tied timestamps for distinct tool names; order ambiguous")
+        out[tid] = [tool for _, tool in events]
+    return out
+
+
+def _otlp_attr_map(raw_attrs: Any, context: str) -> Dict[str, Any]:
+    if raw_attrs is None:
+        return {}
+    if isinstance(raw_attrs, dict):
+        return raw_attrs
+    if not isinstance(raw_attrs, list):
+        raise ValueError(f"{context}: attributes must be a list or object")
+    out: Dict[str, Any] = {}
+    for item in raw_attrs:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            raise ValueError(f"{context}: malformed OTLP attribute entry")
+        val = item.get("value", {})
+        if isinstance(val, dict):
+            for k in ("stringValue", "intValue", "boolValue", "doubleValue"):
+                if k in val:
+                    out[item["key"]] = val[k]
+                    break
+        else:
+            out[item["key"]] = val
+    return out
+
+
+def parse_otlp_json(path: Union[str, Path]) -> Dict[str, List[str]]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("resourceSpans"), list):
+        raise ValueError("OTLP JSON must be an object with a resourceSpans array")
+    grouped: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+    idx = 0
+    for rs in payload["resourceSpans"]:
+        if not isinstance(rs, dict):
+            raise ValueError("Malformed resourceSpans entry")
+        scope_list = rs.get("scopeSpans") or rs.get("instrumentationLibrarySpans") or []
+        if not isinstance(scope_list, list):
+            raise ValueError("scopeSpans must be an array")
+        for ss in scope_list:
+            if not isinstance(ss, dict):
+                raise ValueError("Malformed scopeSpans entry")
+            spans = ss.get("spans", [])
+            if not isinstance(spans, list):
+                raise ValueError("spans must be an array")
+            for span in spans:
+                idx += 1
+                if not isinstance(span, dict):
+                    raise ValueError(f"Span {idx}: must be an object")
+                tid = span.get("traceId") or span.get("trace_id")
+                if not isinstance(tid, str) or not tid.strip():
+                    raise ValueError(f"Span {idx}: valid traceId required")
+                events = grouped[tid]
+                attrs = _otlp_attr_map(span.get("attributes"), f"Span {idx}")
+                op = attrs.get("gen_ai.operation.name", span.get("name", ""))
+                if op != "execute_tool" and "gen_ai.tool.name" not in attrs:
+                    continue
+                tool = attrs.get("gen_ai.tool.name") or span.get("tool_name")
+                if not isinstance(tool, str) or not tool.strip() or tool == OTHER:
+                    raise ValueError(f"Span {idx}: tool name required")
+                stamp = span.get("startTimeUnixNano", span.get("start_time_unix_nano"))
+                ts = _parse_timestamp_ns(stamp, f"Span {idx}")
+                events.append((ts, tool))
+    return _finalize_grouped_events(grouped)
+
+
+def parse_langfuse_json(path: Union[str, Path]) -> Dict[str, List[str]]:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+        records = payload["data"]
+    elif isinstance(payload, list):
+        records = payload
+    else:
+        raise ValueError("Langfuse JSON must be an array or an object with a 'data' array")
+    grouped: Dict[str, List[Tuple[int, str]]] = defaultdict(list)
+
+    def _consume_obs(obs: Any, fallback_tid: Optional[str], ctx: str) -> None:
+        if not isinstance(obs, dict):
+            raise ValueError(f"{ctx}: observation must be an object")
+        tid = obs.get("traceId") or obs.get("trace_id") or fallback_tid
+        if not isinstance(tid, str) or not tid.strip():
+            raise ValueError(f"{ctx}: valid traceId required")
+        events = grouped[tid]
+        meta = obs.get("metadata") or {}
+        if not isinstance(meta, dict):
+            raise ValueError(f"{ctx}: metadata must be an object")
+        otype = str(obs.get("type", "")).upper()
+        meta_tool = meta.get("gen_ai.tool.name") or meta.get("tool_name")
+        is_tool = (otype == "TOOL") or (meta.get("gen_ai.operation.name") == "execute_tool") or (meta_tool is not None)
+        if not is_tool:
+            return
+        tool = meta_tool or obs.get("name")
+        if not isinstance(tool, str) or not tool.strip() or tool == OTHER:
+            raise ValueError(f"{ctx}: tool name required")
+        stamp = obs.get("startTime", obs.get("start_time_unix_nano", obs.get("timestamp")))
+        ts = _parse_timestamp_ns(stamp, ctx)
+        events.append((ts, tool))
+
+    for i, rec in enumerate(records, 1):
+        if not isinstance(rec, dict):
+            raise ValueError(f"Record {i}: must be an object")
+        if "observations" in rec:
+            tid = rec.get("id") or rec.get("traceId") or rec.get("trace_id")
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError(f"Trace record {i}: valid id required")
+            _ = grouped[tid]
+            obs_list = rec["observations"]
+            if not isinstance(obs_list, list):
+                raise ValueError(f"Trace {tid}: observations must be a list")
+            for j, obs in enumerate(obs_list, 1):
+                _consume_obs(obs, tid, f"Trace {tid} obs {j}")
+        else:
+            _consume_obs(rec, None, f"Observation {i}")
+    return _finalize_grouped_events(grouped)
+
+
+def parse_traces(path: Union[str, Path], fmt: str = "auto") -> Dict[str, List[str]]:
+    if fmt == "otel_jsonl":
+        return parse_otel_jsonl(path)
+    if fmt == "otlp_json":
+        return parse_otlp_json(path)
+    if fmt == "langfuse_json":
+        return parse_langfuse_json(path)
+    if fmt != "auto":
+        raise ValueError(f"Unsupported trace format: {fmt}")
+    raw = Path(path).read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+    if raw.startswith("["):
+        return parse_langfuse_json(path)
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return parse_otel_jsonl(path)
+    if isinstance(obj, dict):
+        if "resourceSpans" in obj:
+            return parse_otlp_json(path)
+        if isinstance(obj.get("data"), list):
+            return parse_langfuse_json(path)
+        if "trace_id" in obj:
+            return parse_otel_jsonl(path)
+    raise ValueError("Unable to auto-detect trace format; pass --format otel_jsonl|otlp_json|langfuse_json")
 
 
 def _trace_items(traces):
@@ -660,10 +851,10 @@ def main():
     b.add_argument("--policy");b.add_argument("--depth3",choices=["off","adaptive","full"],default="off")
     b.add_argument("--min-support",type=int,default=5);b.add_argument("--infer-prereq",action="store_true")
     b.add_argument("--pair-deviation",type=float,default=.5);b.add_argument("--loop-z",type=float,default=4)
-    b.add_argument("--triple-deviation",type=float,default=.3)
+    b.add_argument("--triple-deviation",type=float,default=.3);b.add_argument("--format",choices=["auto","otel_jsonl","otlp_json","langfuse_json"],default="auto")
     c=s.add_parser("calibrate")
     c.add_argument("--baseline",required=True);c.add_argument("--clean",required=True)
-    c.add_argument("--target-fpr",type=float,default=.059);c.add_argument("--out",required=True)
+    c.add_argument("--target-fpr",type=float,default=.059);c.add_argument("--out",required=True);c.add_argument("--format",choices=["auto","otel_jsonl","otlp_json","langfuse_json"],default="auto")
     p=s.add_parser("check")
     p.add_argument("--baseline",required=True);p.add_argument("--candidate",required=True)
     p.add_argument("--version",default="candidate");p.add_argument("--min-traces",type=int,default=1)
@@ -671,7 +862,7 @@ def main():
     p.add_argument("--prob-threshold",type=float,default=.10)
     p.add_argument("--batch-report-only",action="store_true",help="Report batch drift without blocking; explicit violations always block.")
     p.add_argument("--max-exemplars",type=int,default=5)
-    p.add_argument("--report",default="");p.add_argument("--json-report",default="")
+    p.add_argument("--report",default="");p.add_argument("--json-report",default="");p.add_argument("--format",choices=["auto","otel_jsonl","otlp_json","langfuse_json"],default="auto")
     args=ap.parse_args()
     try:
         if args.cmd=="demo":_demo();return 0
@@ -681,14 +872,14 @@ def main():
                                   triple_deviation=args.triple_deviation,infer_prereq=args.infer_prereq)
             g=AgentGuardClient([x.strip() for x in args.tools.split(",")],depth3_mode=args.depth3,
                                policy=policy,min_support=args.min_support,config=cfg)
-            g.fit_baseline(parse_otel_jsonl(args.input),args.version)
+            g.fit_baseline(parse_traces(args.input, args.format),args.version)
             g.save_baseline(args.out)
             return 0
         g=AgentGuardClient.load_baseline(args.baseline)
         if args.cmd=="calibrate":
-            print(json.dumps(g.calibrate(parse_otel_jsonl(args.clean),args.target_fpr)))
+            print(json.dumps(g.calibrate(parse_traces(args.clean, args.format),args.target_fpr)))
             g.save_baseline(args.out);return 0
-        r=g.evaluate(parse_otel_jsonl(args.candidate),args.version,min_traces=args.min_traces,
+        r=g.evaluate(parse_traces(args.candidate, args.format),args.version,min_traces=args.min_traces,
                      max_stat_alert_rate=args.max_stat_alert_rate,prob_threshold=args.prob_threshold,
                      fail_on_batch_drift=not args.batch_report_only,max_exemplars=args.max_exemplars)
         report=format_pr_report(r);print(report)
